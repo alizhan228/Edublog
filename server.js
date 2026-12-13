@@ -13,6 +13,7 @@ const UPLOADS = path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOADS, { recursive: true });
 
 const db = new Database(path.join(__dirname, 'data.db'));
+db.pragma('foreign_keys = ON');
 db.exec(`
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -33,6 +34,13 @@ CREATE TABLE IF NOT EXISTS videos(
   thumb TEXT,
   views INTEGER DEFAULT 0,
   tutor_id INTEGER NOT NULL REFERENCES users(id),
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS comments(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
   created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 `);
@@ -67,8 +75,9 @@ app.post('/api/register', (req, res) => {
     return res.status(400).json({ error: 'Name, email and a password of 6+ characters are required' });
   if (db.prepare('SELECT 1 FROM users WHERE email=?').get(email.toLowerCase()))
     return res.status(409).json({ error: 'Email already registered' });
+  const allowedRole = ['student', 'parent', 'tutor'].includes(role) ? role : 'student';
   const r = db.prepare('INSERT INTO users(name,email,password_hash,role) VALUES(?,?,?,?)')
-    .run(name.trim(), email.toLowerCase(), bcrypt.hashSync(password, 10), role === 'tutor' ? 'tutor' : 'student');
+    .run(name.trim(), email.toLowerCase(), bcrypt.hashSync(password, 10), allowedRole);
   const u = db.prepare('SELECT * FROM users WHERE id=?').get(r.lastInsertRowid);
   res.json({ token: sign(u), user: pub(u) });
 });
@@ -82,6 +91,27 @@ app.post('/api/login', (req, res) => {
 });
 
 app.get('/api/me', need, (req, res) => res.json({ user: pub(req.user) }));
+
+app.put('/api/me', need, (req, res) => {
+  const { name, email, password, role } = req.body || {};
+  const nextName = String(name || '').trim();
+  const nextEmail = String(email || '').trim().toLowerCase();
+  if (!nextName) return res.status(400).json({ error: 'Name is required' });
+  if (!nextEmail) return res.status(400).json({ error: 'Email is required' });
+  if (password && password.length < 6) return res.status(400).json({ error: 'Password must be 6+ characters' });
+  const existing = db.prepare('SELECT id FROM users WHERE email=? AND id<>?').get(nextEmail, req.user.id);
+  if (existing) return res.status(409).json({ error: 'Email already registered' });
+  const nextRole = ['student', 'parent', 'tutor'].includes(role) ? role : req.user.role;
+  if (password) {
+    db.prepare('UPDATE users SET name=?, email=?, role=?, password_hash=? WHERE id=?')
+      .run(nextName, nextEmail, nextRole, bcrypt.hashSync(password, 10), req.user.id);
+  } else {
+    db.prepare('UPDATE users SET name=?, email=?, role=? WHERE id=?')
+      .run(nextName, nextEmail, nextRole, req.user.id);
+  }
+  const u = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
+  res.json({ token: sign(u), user: pub(u) });
+});
 
 // ---------- videos ----------
 const upload = multer({
@@ -155,6 +185,43 @@ app.delete('/api/videos/:id', need, (req, res) => {
   if (v.tutor_id !== req.user.id) return res.status(403).json({ error: 'Not your video' });
   [v.file, v.thumb].filter(Boolean).forEach(f => fs.unlink(path.join(__dirname, f), () => {}));
   db.prepare('DELETE FROM videos WHERE id=?').run(v.id);
+  res.json({ ok: true });
+});
+
+app.get('/api/videos/:id/comments', (req, res) => {
+  const v = db.prepare('SELECT 1 FROM videos WHERE id=?').get(req.params.id);
+  if (!v) return res.status(404).json({ error: 'Video not found' });
+  const comments = db.prepare(`
+    SELECT c.id, c.text, c.created_at, c.user_id, u.name AS author
+    FROM comments c
+    JOIN users u ON u.id=c.user_id
+    WHERE c.video_id=?
+    ORDER BY c.created_at ASC, c.id ASC
+  `).all(req.params.id);
+  res.json(comments);
+});
+
+app.post('/api/videos/:id/comments', need, (req, res) => {
+  const v = db.prepare('SELECT 1 FROM videos WHERE id=?').get(req.params.id);
+  if (!v) return res.status(404).json({ error: 'Video not found' });
+  const text = String(req.body?.text || '').trim();
+  if (!text) return res.status(400).json({ error: 'Comment cannot be empty' });
+  if (text.length > 2000) return res.status(400).json({ error: 'Comment is too long' });
+  const r = db.prepare('INSERT INTO comments(video_id,user_id,text) VALUES(?,?,?)')
+    .run(req.params.id, req.user.id, text);
+  const comment = db.prepare(`
+    SELECT c.id, c.text, c.created_at, c.user_id, u.name AS author
+    FROM comments c JOIN users u ON u.id=c.user_id
+    WHERE c.id=?
+  `).get(r.lastInsertRowid);
+  res.status(201).json(comment);
+});
+
+app.delete('/api/comments/:id', need, (req, res) => {
+  const comment = db.prepare('SELECT * FROM comments WHERE id=?').get(req.params.id);
+  if (!comment) return res.status(404).json({ error: 'Comment not found' });
+  if (comment.user_id !== req.user.id) return res.status(403).json({ error: 'Not your comment' });
+  db.prepare('DELETE FROM comments WHERE id=?').run(comment.id);
   res.json({ ok: true });
 });
 
